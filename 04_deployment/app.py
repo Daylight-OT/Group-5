@@ -1,6 +1,6 @@
 # ==========================================================
 # APP.PY - ABUJA ONLY - FINAL FIXED VERSION
-# Fixes: NASA lag, Sunset != Cloudy, Open-Meteo demoted, PV 0.85 loss
+# Fixes: NASA lag, Sunset != Cloudy, Open-Meteo demoted, PV 0.85 loss, RELATIVE thresholds
 # ==========================================================
 import random
 import os
@@ -25,8 +25,7 @@ np.random.seed(RANDOM_STATE)
 os.environ['PYTHONHASHSEED'] = str(RANDOM_STATE)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# 0.85 = 15% loss for inverter + cables + dust - makes PV match real inverter
-SYSTEM_LOSS = 0.85
+SYSTEM_LOSS = 0.85  # 15% loss for inverter + cables + dust
 
 st.set_page_config(page_title="Abuja Solar Forecast", page_icon="☀️", layout="wide")
 
@@ -46,7 +45,6 @@ st.markdown("""
         background-color: #FFA500 !important; border-radius: 12px !important; box-shadow: 0 0 15px #FFA500 !important;
     }
 }
-/* Make Open-Meteo expander smaller / secondary */
 div[data-testid="stExpander"] summary { font-size: 0.9rem !important; color: #666 !important; }
 </style>
 """, unsafe_allow_html=True)
@@ -81,10 +79,9 @@ st.title("☀️ Abuja Solar Power Forecast")
 st.markdown("Live solar prediction using NASA POWER API + Machine Learning | Capstone Project")
 LAT, LON = 9.08, 7.49
 
-# --- FETCH LIVE DATA - FIXED NASA LAG ---
 @st.cache_data(ttl=3600)
 def fetch_live_nasa_data(days_back=35):
-    end_date = lagos_now() - timedelta(days=3)  # NASA is 2-3 days behind
+    end_date = lagos_now() - timedelta(days=3)
     start_date = end_date - timedelta(days=days_back)
     url = "https://power.larc.nasa.gov/api/temporal/daily/point"
     param_sets = [
@@ -190,7 +187,10 @@ st.sidebar.caption("Enter your own panel size - so it works for big or small pan
 panel_area = st.sidebar.number_input("Panel Area (m²) - Check your panel label", min_value=1.0, max_value=100.0, value=10.0, step=1.0)
 panel_eff_pct = st.sidebar.number_input("Panel Efficiency (%)", min_value=5.0, max_value=30.0, value=18.0, step=0.5)
 PANEL_EFF = panel_eff_pct / 100.0
+# FIX: RELATIVE THRESHOLDS - max power YOUR panel can ever make at 1000 W/m2
+MAX_POSSIBLE_KW = panel_area * PANEL_EFF * SYSTEM_LOSS
 st.sidebar.success(f"✅ Using: **{panel_area:.1f} m²** at **{panel_eff_pct:.1f}%** efficiency")
+st.sidebar.caption(f"Your panel max: **{MAX_POSSIBLE_KW:.2f} kW** at perfect noon sun (after 15% loss)")
 
 st.sidebar.markdown("---")
 st.sidebar.header("🔋 Battery Advice")
@@ -268,7 +268,6 @@ if not get_forecast:
     """)
     st.stop()
 
-# --- FETCH + PREDICT (no display yet, so we can reorder display) ---
 with st.spinner("Fetching live NASA data for Abuja..."):
     df = fetch_live_nasa_data()
 if df is None or len(df) == 0:
@@ -283,7 +282,6 @@ if model_loaded:
     pred_irradiance = max(0, pred_irradiance)
     last_temp = float(df.iloc[-1]['temperature (C)'])
     temp_factor = 1 - 0.004 * max(0, last_temp - 25)
-    # FIX: * SYSTEM_LOSS for realistic PV
     pred_pv = pred_irradiance * panel_area * PANEL_EFF * temp_factor / 5.5 * SYSTEM_LOSS
     pred_pv = max(0, float(pred_pv))
     st.success(f"✅ Model loaded: Predicted Irradiance = {pred_irradiance:.2f} kW-hr/m²/day → Your Power = {pred_pv:.2f} kW (after 15% inverter/cable loss)")
@@ -298,9 +296,8 @@ else:
 live = fetch_live_weather_openmeteo()
 now_hour_live = lagos_hour()
 is_evening = now_hour_live >= 17 or now_hour_live < 6
-is_sunset_soon = now_hour_live >= 16  # FIX: Abuja sunset starts ~16:00 in Dec
+is_sunset_soon = now_hour_live >= 16
 
-# --- CALCULATE HOURLY FORECAST FIRST ---
 hours = np.arange(24)
 solar_curve = np.maximum(0, np.sin((hours - 6) / 12 * np.pi)) ** 1.5
 hourly_forecast = np.round(solar_curve * pred_pv, 2)
@@ -312,7 +309,6 @@ if live is not None and live.get("hourly_radiation"):
                 rad = live["hourly_radiation"][i] or 0
                 temp_h = live["hourly_temp"][i] if i < len(live.get("hourly_temp", [])) else 25
                 temp_factor_h = 1 - 0.004 * max(0, temp_h - 25)
-                # FIX: * SYSTEM_LOSS
                 pv_h = (rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_h * SYSTEM_LOSS
                 real_hourly.append(round(max(0, pv_h), 2))
             else:
@@ -322,22 +318,25 @@ if live is not None and live.get("hourly_radiation"):
     except Exception:
         pass
 
-# FIX: Daytime average only 6am-6pm, not 24h average with night 0s
 avg_power = hourly_forecast.mean()
 daytime_hours = hourly_forecast[6:19]
 avg_daytime = float(daytime_hours.mean()) if len(daytime_hours) > 0 else float(avg_power)
+# FIX: Relative ratio for Homeowner / Mini-Grid
+avg_daytime_ratio = avg_daytime / MAX_POSSIBLE_KW if MAX_POSSIBLE_KW > 0 else 0
 
 pv_now = float(hourly_forecast[lagos_hour()]) if len(hourly_forecast) == 24 else float(pred_pv)
 if live is not None and live.get("radiation_live") is not None:
     live_rad = live["radiation_live"] or 0
     live_temp_for_pv = live.get("temp_live") or 25
     temp_factor_live = 1 - 0.004 * max(0, live_temp_for_pv - 25)
-    # FIX: * SYSTEM_LOSS - this is the accurate live PV
     pv_from_live = (live_rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_live * SYSTEM_LOSS
     pv_now = round(max(0, pv_from_live), 2)
 
+# FIX: PV Now ratio
+pv_now_ratio = pv_now / MAX_POSSIBLE_KW if MAX_POSSIBLE_KW > 0 else 0
+
 # ==========================================================
-# DISPLAY 1: MAIN FORECAST FIRST - NASA + ML (THE PROJECT)
+# DISPLAY 1: MAIN FORECAST FIRST - NASA + ML
 # ==========================================================
 st.subheader(f"📊 Live Forecast for Abuja - {lagos_now().strftime('%d %b %Y')} | NASA + ML Model")
 col1, col2, col3, col4 = st.columns(4)
@@ -382,20 +381,21 @@ with col3:
         st.caption("🏜️ Dry Air")
 with col4:
     st.metric("⚡ PV Power Now", f"{pv_output:.2f} kW")
+    # FIX: Relative caption, not fixed 2.5 kW
     if is_evening_forecast or is_sunset_soon:
         st.caption("🌙 Sun is setting - Power dropping naturally")
-    elif pv_output >= 2.5:
-        st.caption("⭐ Excellence - Very well")
-    elif pv_output >= 1.5:
-        st.caption("👍 Good - Working okay")
+    elif pv_now_ratio >= 0.75:
+        st.caption(f"⭐ Excellence - {pv_now_ratio*100:.0f}% of your panel max")
+    elif pv_now_ratio >= 0.4:
+        st.caption(f"👍 Good - {pv_now_ratio*100:.0f}% of your panel max")
     elif pv_output > 0:
-        st.caption("⚠️ Low - Not much")
+        st.caption(f"⚠️ Low - {pv_now_ratio*100:.0f}% of your panel max")
     else:
         st.caption("🌑 No power - Night")
-st.caption(f"Model predicted irradiance: {pred_irradiance:.2f} kW-hr/m²/day | Your panel: {panel_area:.1f} m² at {panel_eff_pct:.1f}% → Predicted Power: {pred_pv:.2f} kW (includes 15% system loss)")
+st.caption(f"Model predicted irradiance: {pred_irradiance:.2f} kW-hr/m²/day | Your panel: {panel_area:.1f} m² at {panel_eff_pct:.1f}% → Predicted Power: {pred_pv:.2f} kW (includes 15% system loss) | Panel max: {MAX_POSSIBLE_KW:.2f} kW")
 
 # ==========================================================
-# DISPLAY 2: OPEN-METEO SECONDARY - COLLAPSED, SMALLER
+# DISPLAY 2: OPEN-METEO SECONDARY - COLLAPSED
 # ==========================================================
 if live is not None:
     with st.expander("🌤️ Live Right Now in Abuja - Open-Meteo (Secondary Check - Click to open)", expanded=False):
@@ -453,7 +453,6 @@ if live is not None:
 else:
     st.info("ℹ️ Live Open-Meteo data unavailable right now. Showing NASA forecast only. System still predicts from NASA + ML model (fallback).")
 
-# --- GRAPH 1 ---
 st.subheader("📈 24-Hour Solar Forecast - Abuja (From Open-Meteo Hourly)")
 fig, ax = plt.subplots(figsize=(12, 4))
 ax.plot(hours, hourly_forecast, marker='o', color='#FFA500', linewidth=2, label='Predicted PV Power (Open-Meteo)')
@@ -467,7 +466,6 @@ ax.grid(alpha=0.3)
 ax.legend()
 st.pyplot(fig)
 
-# --- GRAPH 2 ---
 st.subheader("📉 Last 30 Days Irradiance Trend - Abuja")
 fig2, ax2 = plt.subplots(figsize=(12, 3))
 ax2.plot(df['date'].tail(30), df['irradiance (kW-hr/m^2/day)'].tail(30), color='#1E90FF', marker='o')
@@ -477,20 +475,32 @@ ax2.grid(alpha=0.3)
 plt.xticks(rotation=45)
 st.pyplot(fig2)
 
-# --- TABLE ---
+# --- TABLE - FIXED RELATIVE ---
 st.subheader("📋 Hourly Breakdown")
+# FIX: Status is now % of YOUR panel max, not fixed 2.5 kW
+def _status(v):
+    if v == 0:
+        return 'Night'
+    r = v / MAX_POSSIBLE_KW if MAX_POSSIBLE_KW > 0 else 0
+    if r < 0.4:
+        return 'Low'
+    if r < 0.75:
+        return 'Moderate'
+    return 'High'
 hourly_df = pd.DataFrame({
     'Hour': [f"{h}:00" for h in hours],
     'Predicted PV Power (kW)': hourly_forecast,
-    'Status': ['Night' if v == 0 else 'Low' if v < 1 else 'Moderate' if v < 2.5 else 'High' for v in hourly_forecast]
+    'Status': [_status(v) for v in hourly_forecast]
 })
 st.dataframe(hourly_df, use_container_width=True)
+st.caption(f"Status is relative to YOUR panel: High = >75% of {MAX_POSSIBLE_KW:.2f} kW max, Moderate = 40-75%, Low = <40%. So 1.21 kW at 1pm on a 10 m² panel = High.")
 
-# --- RECOMMENDATION - FIXED SUNSET ---
+# --- RECOMMENDATION - FIXED ---
 st.subheader("💡 Recommendation")
 if is_evening_forecast or is_sunset_soon:
     st.info("🌙 It is evening now in Abuja. Today's sun is finished / setting. This is NOT cloudy weather - it's just sunset. Save your battery for tonight, use grid / generator if needed. Tomorrow's sun will charge again.")
 elif user_type == "Grid Operator":
+    # Grid keeps ABSOLUTE kW - grid cares about real kW
     if avg_daytime > 1.4:
         st.success("✅ High solar in Abuja. You can reduce reliance on grid / diesel today.")
     elif avg_daytime > 0.7:
@@ -498,21 +508,22 @@ elif user_type == "Grid Operator":
     else:
         st.error("🔴 Low solar in Abuja. Expect cloudy / rainy. Switch to grid / battery backup.")
 elif user_type == "Mini-Grid Operator":
-    if avg_daytime > 1.4:
+    # Relative for Mini-Grid / Homeowner
+    if avg_daytime_ratio > 0.75:
         st.success("✅ High solar in Abuja. Charge batteries fully, you can serve more households today.")
-    elif avg_daytime > 0.7:
+    elif avg_daytime_ratio > 0.4:
         st.warning("⚠️ Moderate solar in Abuja. Manage load, prioritize essential loads in evening.")
     else:
         st.error("🔴 Low solar in Abuja. Conserve battery, use diesel backup if available.")
 else:
-    if avg_daytime > 1.4:
+    if avg_daytime_ratio > 0.75:
         st.success("✅ Great day in Abuja! Run washing machine, pump water, charge devices with solar.")
-    elif avg_daytime > 0.7:
+    elif avg_daytime_ratio > 0.4:
         st.warning("⚠️ Okay day in Abuja. Use solar in afternoon, save battery for night.")
     else:
         st.error("🔴 Cloudy day in Abuja. Don't rely on solar alone, keep PHCN / generator ready.")
 
-# --- BATTERY ADVICE ---
+# --- BATTERY ADVICE - FIXED RELATIVE ---
 st.subheader("🔋 Battery Advice - What To Do Now")
 now_hour = lagos_hour()
 remaining_energy = float(hourly_forecast[now_hour:].sum())
@@ -531,9 +542,9 @@ b2.caption("Total sun left today, before your load")
 b3.metric("⏱️ Time to Full", f"{hours_to_full:.1f} hrs" if hours_to_full < 20 else "Not today")
 if is_evening_forecast or is_sunset_soon:
     st.error(f"🔴 SAVE BATTERY FOR TONIGHT - Sun has set / setting. No more charging today. You have {battery_now_kwh:.1f} kWh in battery. Use only lights / fan / phone. Use grid / generator if you must.")
-elif pv_now > 2.0:
+elif pv_now_ratio > 0.75:
     st.success(f"✅ CHARGE NOW - Best window 11am to 3pm. You have ~{solar_after_load:.1f} kWh left after your load. Battery can be full in ~{hours_to_full:.1f} hrs. Run freezer / washing machine / pump now.")
-elif pv_now > 0.8:
+elif pv_now_ratio > 0.4:
     st.warning(f"⚠️ CHARGE SLOWLY - Moderate sun. You have ~{solar_after_load:.1f} kWh left. Charge battery slowly, run only essential loads. Save battery for evening.")
 else:
     st.error(f"🔴 SAVE BATTERY - Low sun. Only ~{solar_after_load:.1f} kWh left. Don't charge heavy loads. Keep battery for lights / fan / phone at night. Use grid / generator if you must.")
@@ -542,7 +553,6 @@ if solar_after_load >= battery_needed_kwh:
 else:
     st.info(f"💡 Heads up: Today's remaining sun ({solar_after_load:.1f} kWh) is NOT enough to fill your battery ({battery_needed_kwh:.1f} kWh needed). Prioritize essentials.")
 
-# --- BATTERY HEALTH ---
 st.subheader("🩺 Battery Health - How Strong Is Your Battery?")
 health_loss = (battery_age_months * 0.25) + (battery_cycles * 0.02)
 health_pct = max(50.0, 100.0 - health_loss)
@@ -564,4 +574,4 @@ st.caption(f"Based on: {battery_age_months} months old, charging {charge_how_oft
 
 csv = hourly_df.to_csv(index=False)
 st.download_button("⬇️ Download Forecast for Abuja (CSV)", csv, "solar_forecast_abuja.csv", "text/csv")
-st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility | PV includes 15% system loss")
+st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility | PV includes 15% system loss | Status is % of your panel max")
