@@ -1,6 +1,7 @@
 # ==========================================================
-# APP.PY - ABUJA ONLY
+# APP.PY - ABUJA ONLY - FIXED VERSION
 # Model predicts IRRADIANCE. Power is calculated here from YOUR panel.
+# Fix: NASA lag 3 days, robust -999 handling, correct model path
 # ==========================================================
 import random
 import os
@@ -25,6 +26,9 @@ RANDOM_STATE = 42
 random.seed(RANDOM_STATE)
 np.random.seed(RANDOM_STATE)
 os.environ['PYTHONHASHSEED'] = str(RANDOM_STATE)
+
+# --- FIX: BASE DIR FOR MODEL FILES ---
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 st.set_page_config(page_title="Abuja Solar Forecast", page_icon="☀️", layout="wide")
 
@@ -85,50 +89,72 @@ st.title("☀️ Abuja Solar Power Forecast")
 st.markdown("Live solar prediction using NASA POWER API + Machine Learning | Capstone Project")
 LAT, LON = 9.08, 7.49
 
-# --- FETCH LIVE DATA ---
+# --- FETCH LIVE DATA - FIXED ---
 @st.cache_data(ttl=3600)
 def fetch_live_nasa_data(days_back=35):
-    end_date = lagos_now()
+    # FIX 1: NASA is 2-3 days behind, never ask for today
+    end_date = lagos_now() - timedelta(days=3)
     start_date = end_date - timedelta(days=days_back)
     url = "https://power.larc.nasa.gov/api/temporal/daily/point"
-    params = {
-        "parameters": "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M,PS,CLOUD_AMT_DAY",
-        "community": "RE",
-        "longitude": LON, "latitude": LAT,
-        "start": start_date.strftime("%Y%m%d"),
-        "end": end_date.strftime("%Y%m%d"),
-        "format": "JSON"
-    }
-    try:
-        response = requests.get(url, params=params, timeout=30)
-        if response.status_code != 200:
-            st.error(f"NASA API Error: {response.status_code}")
-            return None
-        data = response.json()
-        df = pd.DataFrame(data['properties']['parameter'])
-        df.index = pd.to_datetime(df.index, format='%Y%m%d')
-        df = df.reset_index().rename(columns={'index': 'date'})
-        df = df.rename(columns={
-            'ALLSKY_SFC_SW_DWN': 'irradiance (kW-hr/m^2/day)', 'T2M': 'temperature (C)',
-            'RH2M': 'humidity (%)', 'WS2M': 'wind_speed (m/s)', 'PS': 'pressure (kPa)',
-            'CLOUD_AMT_DAY': 'cloud_cover (%)'
-        })
-        df = df.replace(-999, np.nan)
-        df = df.interpolate().ffill().bfill()
-        df['month'] = df['date'].dt.month
-        df['day_of_year'] = df['date'].dt.dayofyear
-        df['month_sin'] = np.sin(2 * np.pi * df['month'] / 12)
-        df['month_cos'] = np.cos(2 * np.pi * df['month'] / 12)
-        df['day_sin'] = np.sin(2 * np.pi * df['day_of_year'] / 365.25)
-        df['day_cos'] = np.cos(2 * np.pi * df['day_of_year'] / 365.25)
-        for lag in [1, 2, 3, 7]:
-            df[f'irradiance_lag_{lag}'] = df['irradiance (kW-hr/m^2/day)'].shift(lag)
-        df['irradiance_roll_7'] = df['irradiance (kW-hr/m^2/day)'].shift(1).rolling(7).mean()
-        df = df.dropna().reset_index(drop=True)
-        return df
-    except Exception as e:
-        st.error(f"Failed to fetch live data: {e}")
-        return None
+    # FIX 2: Try full params first, fallback without CLOUD_AMT_DAY if NASA rejects it
+    param_sets = [
+        "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M,PS,CLOUD_AMT_DAY",
+        "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M,PS",
+        "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M",
+    ]
+    headers = {"User-Agent": "Mozilla/5.0 Streamlit Abuja Solar App"}
+    for param_str in param_sets:
+        try:
+            params = {
+                "parameters": param_str,
+                "community": "RE",
+                "longitude": LON, "latitude": LAT,
+                "start": start_date.strftime("%Y%m%d"),
+                "end": end_date.strftime("%Y%m%d"),
+                "format": "JSON"
+            }
+            response = requests.get(url, params=params, headers=headers, timeout=30)
+            if response.status_code != 200:
+                continue
+            data = response.json()
+            params_dict = data['properties']['parameter']
+            df = pd.DataFrame(params_dict)
+            df.index = pd.to_datetime(df.index, format='%Y%m%d')
+            df = df.reset_index().rename(columns={'index': 'date'})
+            # Rename only columns that exist
+            rename_map = {
+                'ALLSKY_SFC_SW_DWN': 'irradiance (kW-hr/m^2/day)', 'T2M': 'temperature (C)',
+                'RH2M': 'humidity (%)', 'WS2M': 'wind_speed (m/s)', 'PS': 'pressure (kPa)',
+                'CLOUD_AMT_DAY': 'cloud_cover (%)'
+            }
+            df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+            # FIX 3: If cloud_cover missing, create it as 20% default
+            if 'cloud_cover (%)' not in df.columns:
+                df['cloud_cover (%)'] = 20.0
+            # FIX 4: Remove -999 rows BEFORE interpolate, don't let them poison lags
+            df = df.replace(-999, np.nan)
+            # Drop rows where irradiance itself is missing - can't predict from nothing
+            df = df.dropna(subset=['irradiance (kW-hr/m^2/day)'])
+            if len(df) < 10:
+                continue
+            df = df.sort_values('date').reset_index(drop=True)
+            df = df.interpolate(limit_direction='both').ffill().bfill()
+            df['month'] = df['date'].dt.month
+            df['day_of_year'] = df['date'].dt.dayofyear
+            df['month_sin'] = np.sin(2 * np.pi * df['month'] / 12)
+            df['month_cos'] = np.cos(2 * np.pi * df['month'] / 12)
+            df['day_sin'] = np.sin(2 * np.pi * df['day_of_year'] / 365.25)
+            df['day_cos'] = np.cos(2 * np.pi * df['day_of_year'] / 365.25)
+            for lag in [1, 2, 3, 7]:
+                df[f'irradiance_lag_{lag}'] = df['irradiance (kW-hr/m^2/day)'].shift(lag)
+            df['irradiance_roll_7'] = df['irradiance (kW-hr/m^2/day)'].shift(1).rolling(7).mean()
+            df = df.dropna().reset_index(drop=True)
+            if len(df) == 0:
+                continue
+            return df
+        except Exception:
+            continue
+    return None
 
 # --- LIVE WEATHER API (Open-Meteo) ---
 @st.cache_data(ttl=600)
@@ -141,7 +167,7 @@ def fetch_live_weather_openmeteo():
         "timezone": "Africa/Lagos", "forecast_days": 2
     }
     try:
-        r = requests.get(url, params=params, timeout=15)
+        r = requests.get(url, params=params, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code != 200:
             return None
         j = r.json()
@@ -157,12 +183,12 @@ def fetch_live_weather_openmeteo():
     except Exception:
         return None
 
-# --- LOAD MODEL - NO SCALER ---
+# --- LOAD MODEL - FIXED PATH ---
 @st.cache_resource
 def load_trained_model():
     try:
-        model = joblib.load('best_model.pkl')
-        features = joblib.load('feature_list.pkl')
+        model = joblib.load(os.path.join(BASE_DIR, 'best_model.pkl'))
+        features = joblib.load(os.path.join(BASE_DIR, 'feature_list.pkl'))
         return model, features, True
     except Exception as e:
         st.error(f"Model load failed: {e}")
@@ -175,11 +201,6 @@ forecast_days = st.sidebar.slider("Forecast Days", 1, 7, 3)
 user_type = st.sidebar.selectbox("👤 I am a...", ["Grid Operator", "Mini-Grid Operator", "Homeowner"])
 get_forecast = st.sidebar.button("🚀 Get Live Forecast")
 
-# ==========================================================
-# *** NEW - PANEL SETTINGS ***
-# Model predicts irradiance for EVERYONE.
-# User enters THEIR panel here, we calculate THEIR power.
-# ==========================================================
 st.sidebar.markdown("---")
 st.sidebar.header("☀️ Your Solar Panel")
 st.sidebar.caption("Enter your own panel size - so it works for big or small panels.")
@@ -188,9 +209,6 @@ panel_eff_pct = st.sidebar.number_input("Panel Efficiency (%)", min_value=5.0, m
 PANEL_EFF = panel_eff_pct / 100.0
 st.sidebar.success(f"✅ Using: **{panel_area:.1f} m²** at **{panel_eff_pct:.1f}%** efficiency")
 
-# ==========================================================
-# BATTERY ADVICE
-# ==========================================================
 st.sidebar.markdown("---")
 st.sidebar.header("🔋 Battery Advice")
 st.sidebar.caption("Don't worry about kWh - just pick what you have, we calculate it for you.")
@@ -240,9 +258,6 @@ if use_washing: daily_load += 1.0
 if daily_load == 0: daily_load = 2.0
 st.sidebar.success(f"✅ You will use about: **{daily_load:.1f} kWh today** - Calculated automatically")
 
-# ==========================================================
-# BATTERY HEALTH
-# ==========================================================
 st.sidebar.markdown("---")
 st.sidebar.header("🩺 Battery Health")
 battery_age_months = st.sidebar.number_input("How long have you been using this battery? (months ago)", min_value=0, max_value=120, value=12, step=1)
@@ -270,7 +285,6 @@ if not get_forecast:
     """)
     st.stop()
 
-# --- PREDICTION - *** CORRECTED: MODEL -> IRRADIANCE -> POWER *** ---
 with st.spinner("Fetching live NASA data for Abuja..."):
     df = fetch_live_nasa_data()
 if df is None or len(df) == 0:
@@ -296,7 +310,6 @@ else:
     pred_pv = max(0, float(pred_pv))
     st.warning("⚠️ best_model.pkl not found. Using physics formula as demo.")
 
-# --- FETCH LIVE OPEN-METEO ---
 live = fetch_live_weather_openmeteo()
 now_hour_live = lagos_hour()
 is_evening = now_hour_live >= 17 or now_hour_live < 6
@@ -356,7 +369,6 @@ if live is not None:
 else:
     st.info("ℹ️ Live Open-Meteo data unavailable right now. Showing NASA forecast only. System still predicts from NASA + ML model (fallback).")
 
-# --- 24H CURVE ---
 hours = np.arange(24)
 solar_curve = np.maximum(0, np.sin((hours - 6) / 12 * np.pi)) ** 1.5
 hourly_forecast = np.round(solar_curve * pred_pv, 2)
@@ -378,7 +390,6 @@ if live is not None and live.get("hourly_radiation"):
         pass
 avg_power = hourly_forecast.mean()
 
-# --- PV NOW ---
 pv_now = float(hourly_forecast[lagos_hour()]) if len(hourly_forecast) == 24 else float(pred_pv)
 if live is not None and live.get("radiation_live") is not None:
     live_rad = live["radiation_live"] or 0
@@ -387,7 +398,6 @@ if live is not None and live.get("radiation_live") is not None:
     pv_from_live = (live_rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_live
     pv_now = round(max(0, pv_from_live), 2)
 
-# --- METRICS ---
 st.subheader(f"📊 Live Forecast for Abuja - {lagos_now().strftime('%d %b %Y')}")
 col1, col2, col3, col4 = st.columns(4)
 last = df.iloc[-1]
@@ -443,7 +453,6 @@ with col4:
         st.caption("🌑 No power - Night")
 st.caption(f"Model predicted irradiance: {pred_irradiance:.2f} kW-hr/m²/day | Your panel: {panel_area:.1f} m² at {panel_eff_pct:.1f}% → Predicted Power: {pred_pv:.2f} kW")
 
-# --- GRAPH 1 ---
 st.subheader("📈 24-Hour Solar Forecast - Abuja (From Open-Meteo Hourly)")
 fig, ax = plt.subplots(figsize=(12, 4))
 ax.plot(hours, hourly_forecast, marker='o', color='#FFA500', linewidth=2, label='Predicted PV Power (Open-Meteo)')
@@ -457,7 +466,6 @@ ax.grid(alpha=0.3)
 ax.legend()
 st.pyplot(fig)
 
-# --- GRAPH 2 ---
 st.subheader("📉 Last 30 Days Irradiance Trend - Abuja")
 fig2, ax2 = plt.subplots(figsize=(12, 3))
 ax2.plot(df['date'].tail(30), df['irradiance (kW-hr/m^2/day)'].tail(30), color='#1E90FF', marker='o')
@@ -467,7 +475,6 @@ ax2.grid(alpha=0.3)
 plt.xticks(rotation=45)
 st.pyplot(fig2)
 
-# --- TABLE ---
 st.subheader("📋 Hourly Breakdown")
 hourly_df = pd.DataFrame({
     'Hour': [f"{h}:00" for h in hours],
@@ -476,7 +483,6 @@ hourly_df = pd.DataFrame({
 })
 st.dataframe(hourly_df, use_container_width=True)
 
-# --- RECOMMENDATION ---
 st.subheader("💡 Recommendation")
 if is_evening_forecast:
     st.info("🌙 It is evening now in Abuja. Today's sun is finished. Save your battery for tonight, use grid / generator if needed. Tomorrow's sun will charge again.")
@@ -502,7 +508,6 @@ else:
     else:
         st.error("🔴 Cloudy day in Abuja. Don't rely on solar alone, keep PHCN / generator ready.")
 
-# --- BATTERY ADVICE ---
 st.subheader("🔋 Battery Advice - What To Do Now")
 now_hour = lagos_hour()
 remaining_energy = float(hourly_forecast[now_hour:].sum())
@@ -532,7 +537,6 @@ if solar_after_load >= battery_needed_kwh:
 else:
     st.info(f"💡 Heads up: Today's remaining sun ({solar_after_load:.1f} kWh) is NOT enough to fill your battery ({battery_needed_kwh:.1f} kWh needed). Prioritize essentials.")
 
-# --- BATTERY HEALTH ---
 st.subheader("🩺 Battery Health - How Strong Is Your Battery?")
 health_loss = (battery_age_months * 0.25) + (battery_cycles * 0.02)
 health_pct = max(50.0, 100.0 - health_loss)
@@ -552,7 +556,6 @@ else:
     st.error(f"🔴 WEAK BATTERY ({health_pct:.0f}%) - Your battery now holds only {real_capacity:.2f} kWh out of {battery_size:.1f} kWh. Consider replacing soon. Don't rely on it alone for the full night - keep grid / generator backup.")
 st.caption(f"Based on: {battery_age_months} months old, charging {charge_how_often.lower()}. Estimate only, not a lab test.")
 
-# --- DOWNLOAD ---
 csv = hourly_df.to_csv(index=False)
 st.download_button("⬇️ Download Forecast for Abuja (CSV)", csv, "solar_forecast_abuja.csv", "text/csv")
 st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility")
