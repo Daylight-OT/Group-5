@@ -1,7 +1,6 @@
 # ==========================================================
-# APP.PY - ABUJA ONLY - FIXED VERSION
-# Model predicts IRRADIANCE. Power is calculated here from YOUR panel.
-# Fix: NASA lag 3 days, robust -999 handling, correct model path
+# APP.PY - ABUJA ONLY - FINAL FIXED VERSION
+# Fixes: NASA lag, Sunset != Cloudy, Open-Meteo demoted, PV 0.85 loss
 # ==========================================================
 import random
 import os
@@ -14,35 +13,28 @@ import matplotlib.pyplot as plt
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-# --- LAGOS TIME ---
 LAGOS_TZ = ZoneInfo("Africa/Lagos")
 def lagos_now():
     return datetime.now(LAGOS_TZ)
 def lagos_hour():
     return datetime.now(LAGOS_TZ).hour
 
-# --- REPRODUCIBILITY ---
 RANDOM_STATE = 42
 random.seed(RANDOM_STATE)
 np.random.seed(RANDOM_STATE)
 os.environ['PYTHONHASHSEED'] = str(RANDOM_STATE)
 
-# --- FIX: BASE DIR FOR MODEL FILES ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 0.85 = 15% loss for inverter + cables + dust - makes PV match real inverter
+SYSTEM_LOSS = 0.85
 
 st.set_page_config(page_title="Abuja Solar Forecast", page_icon="☀️", layout="wide")
 
-# ==========================================================
-# FIX: SIDEBAR NOTICEABLE ON PHONE, CLEAN ON LAPTOP
-# ==========================================================
 st.markdown("""
 <style>
 .phone-banner { display: none !important; }
 @media (max-width: 768px) {
-    .phone-banner {
-        display: block !important;
-        animation: bannerPulse 1.5s infinite !important;
-    }
+    .phone-banner { display: block !important; animation: bannerPulse 1.5s infinite !important; }
     @keyframes bannerPulse {
         0% { transform: scale(1); box-shadow: 0 0 0px #FFA500; }
         50% { transform: scale(1.02); box-shadow: 0 0 20px #FFA500; }
@@ -51,11 +43,11 @@ st.markdown("""
     [data-testid="collapsedControl"],
     [data-testid="stSidebarCollapsedControl"],
     [data-testid="stSidebarCollapseButton"] {
-        background-color: #FFA500 !important;
-        border-radius: 12px !important;
-        box-shadow: 0 0 15px #FFA500 !important;
+        background-color: #FFA500 !important; border-radius: 12px !important; box-shadow: 0 0 15px #FFA500 !important;
     }
 }
+/* Make Open-Meteo expander smaller / secondary */
+div[data-testid="stExpander"] summary { font-size: 0.9rem !important; color: #666 !important; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -89,14 +81,12 @@ st.title("☀️ Abuja Solar Power Forecast")
 st.markdown("Live solar prediction using NASA POWER API + Machine Learning | Capstone Project")
 LAT, LON = 9.08, 7.49
 
-# --- FETCH LIVE DATA - FIXED ---
+# --- FETCH LIVE DATA - FIXED NASA LAG ---
 @st.cache_data(ttl=3600)
 def fetch_live_nasa_data(days_back=35):
-    # FIX 1: NASA is 2-3 days behind, never ask for today
-    end_date = lagos_now() - timedelta(days=3)
+    end_date = lagos_now() - timedelta(days=3)  # NASA is 2-3 days behind
     start_date = end_date - timedelta(days=days_back)
     url = "https://power.larc.nasa.gov/api/temporal/daily/point"
-    # FIX 2: Try full params first, fallback without CLOUD_AMT_DAY if NASA rejects it
     param_sets = [
         "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M,PS,CLOUD_AMT_DAY",
         "ALLSKY_SFC_SW_DWN,T2M,RH2M,WS2M,PS",
@@ -106,8 +96,7 @@ def fetch_live_nasa_data(days_back=35):
     for param_str in param_sets:
         try:
             params = {
-                "parameters": param_str,
-                "community": "RE",
+                "parameters": param_str, "community": "RE",
                 "longitude": LON, "latitude": LAT,
                 "start": start_date.strftime("%Y%m%d"),
                 "end": end_date.strftime("%Y%m%d"),
@@ -121,19 +110,15 @@ def fetch_live_nasa_data(days_back=35):
             df = pd.DataFrame(params_dict)
             df.index = pd.to_datetime(df.index, format='%Y%m%d')
             df = df.reset_index().rename(columns={'index': 'date'})
-            # Rename only columns that exist
             rename_map = {
                 'ALLSKY_SFC_SW_DWN': 'irradiance (kW-hr/m^2/day)', 'T2M': 'temperature (C)',
                 'RH2M': 'humidity (%)', 'WS2M': 'wind_speed (m/s)', 'PS': 'pressure (kPa)',
                 'CLOUD_AMT_DAY': 'cloud_cover (%)'
             }
             df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
-            # FIX 3: If cloud_cover missing, create it as 20% default
             if 'cloud_cover (%)' not in df.columns:
                 df['cloud_cover (%)'] = 20.0
-            # FIX 4: Remove -999 rows BEFORE interpolate, don't let them poison lags
             df = df.replace(-999, np.nan)
-            # Drop rows where irradiance itself is missing - can't predict from nothing
             df = df.dropna(subset=['irradiance (kW-hr/m^2/day)'])
             if len(df) < 10:
                 continue
@@ -156,7 +141,6 @@ def fetch_live_nasa_data(days_back=35):
             continue
     return None
 
-# --- LIVE WEATHER API (Open-Meteo) ---
 @st.cache_data(ttl=600)
 def fetch_live_weather_openmeteo():
     url = "https://api.open-meteo.com/v1/forecast"
@@ -183,7 +167,6 @@ def fetch_live_weather_openmeteo():
     except Exception:
         return None
 
-# --- LOAD MODEL - FIXED PATH ---
 @st.cache_resource
 def load_trained_model():
     try:
@@ -285,6 +268,7 @@ if not get_forecast:
     """)
     st.stop()
 
+# --- FETCH + PREDICT (no display yet, so we can reorder display) ---
 with st.spinner("Fetching live NASA data for Abuja..."):
     df = fetch_live_nasa_data()
 if df is None or len(df) == 0:
@@ -299,76 +283,24 @@ if model_loaded:
     pred_irradiance = max(0, pred_irradiance)
     last_temp = float(df.iloc[-1]['temperature (C)'])
     temp_factor = 1 - 0.004 * max(0, last_temp - 25)
-    pred_pv = pred_irradiance * panel_area * PANEL_EFF * temp_factor / 5.5
+    # FIX: * SYSTEM_LOSS for realistic PV
+    pred_pv = pred_irradiance * panel_area * PANEL_EFF * temp_factor / 5.5 * SYSTEM_LOSS
     pred_pv = max(0, float(pred_pv))
-    st.success(f"✅ Model loaded: Predicted Irradiance = {pred_irradiance:.2f} kW-hr/m²/day → Your Power = {pred_pv:.2f} kW")
+    st.success(f"✅ Model loaded: Predicted Irradiance = {pred_irradiance:.2f} kW-hr/m²/day → Your Power = {pred_pv:.2f} kW (after 15% inverter/cable loss)")
 else:
     last = df.iloc[-1]
     pred_irradiance = float(last['irradiance (kW-hr/m^2/day)'])
     temp_factor = 1 - 0.004 * max(0, last['temperature (C)'] - 25)
-    pred_pv = pred_irradiance * panel_area * PANEL_EFF * temp_factor / 5.5
+    pred_pv = pred_irradiance * panel_area * PANEL_EFF * temp_factor / 5.5 * SYSTEM_LOSS
     pred_pv = max(0, float(pred_pv))
     st.warning("⚠️ best_model.pkl not found. Using physics formula as demo.")
 
 live = fetch_live_weather_openmeteo()
 now_hour_live = lagos_hour()
 is_evening = now_hour_live >= 17 or now_hour_live < 6
+is_sunset_soon = now_hour_live >= 16  # FIX: Abuja sunset starts ~16:00 in Dec
 
-if live is not None:
-    st.subheader("🌤️ Live Right Now in Abuja - Open-Meteo API")
-    c1, c2, c3, c4 = st.columns(4)
-    live_radiation = live['radiation_live'] if live['radiation_live'] is not None else 0
-    with c1:
-        st.metric("☀️ Live Radiation", f"{live_radiation:.0f} W/m²")
-        if is_evening:
-            st.caption("🌙 Sun is setting - No more charging today")
-        elif live_radiation >= 600:
-            st.caption("🔥 Very Hot Sun - Charging very fast")
-        elif live_radiation >= 300:
-            st.caption("☀️ Hot Sun - Charging well")
-        elif live_radiation >= 100:
-            st.caption("🌤️ Small Sun - Charging slowly")
-        else:
-            st.caption("🌑 No Sun - Not charging")
-    live_temp = live['temp_live'] if live['temp_live'] is not None else 0
-    with c2:
-        st.metric("🌡️ Live Temp (Right Now)", f"{live_temp:.1f} °C")
-        if live_temp >= 35:
-            st.caption("🥵 Very Hot")
-        elif live_temp >= 28:
-            st.caption("☀️ Hot")
-        elif live_temp >= 22:
-            st.caption("😊 Fine / Cool")
-        else:
-            st.caption("❄️ Cold")
-    live_cloud = live['cloud_live'] if live['cloud_live'] is not None else 0
-    with c3:
-        st.metric("☁️ Cloud Cover", f"{live_cloud:.0f} %")
-        if is_evening:
-            st.caption("🌙 Night time - Cloud does not matter now")
-        elif live_cloud <= 10:
-            st.caption("☀️ Clear Sky - No cloud")
-        elif live_cloud <= 50:
-            st.caption("⛅ Small Cloud")
-        else:
-            st.caption("☁️ Plenty Cloud - Sun is blocked")
-    live_wind = live['wind_live'] if live['wind_live'] is not None else 0
-    with c4:
-        st.metric("💨 Wind", f"{live_wind:.1f} km/h")
-        if live_wind >= 30:
-            st.caption("💨 Strong Wind")
-        elif live_wind >= 10:
-            st.caption("🍃 Small Wind")
-        else:
-            st.caption("😊 Calm - No wind")
-    if is_evening:
-        st.info("🌙 Evening / Night time - Sun is setting / already down. No more charging today. Use your battery / grid for tonight. Tomorrow sun will come again.")
-    elif live['radiation_live'] is not None and live['radiation_live'] < 200 and pred_pv > 2.5:
-        st.warning("⚠️ Live sky is cloudy right now, but daily forecast is high. Expect lower power for the next 1-2 hours, then it should recover.")
-    st.caption(f"Live update: {live['time']} | Source: Open-Meteo (free, no key) | Location: Abuja 9.08, 7.49")
-else:
-    st.info("ℹ️ Live Open-Meteo data unavailable right now. Showing NASA forecast only. System still predicts from NASA + ML model (fallback).")
-
+# --- CALCULATE HOURLY FORECAST FIRST ---
 hours = np.arange(24)
 solar_curve = np.maximum(0, np.sin((hours - 6) / 12 * np.pi)) ** 1.5
 hourly_forecast = np.round(solar_curve * pred_pv, 2)
@@ -380,7 +312,8 @@ if live is not None and live.get("hourly_radiation"):
                 rad = live["hourly_radiation"][i] or 0
                 temp_h = live["hourly_temp"][i] if i < len(live.get("hourly_temp", [])) else 25
                 temp_factor_h = 1 - 0.004 * max(0, temp_h - 25)
-                pv_h = (rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_h
+                # FIX: * SYSTEM_LOSS
+                pv_h = (rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_h * SYSTEM_LOSS
                 real_hourly.append(round(max(0, pv_h), 2))
             else:
                 real_hourly.append(0.0)
@@ -388,17 +321,25 @@ if live is not None and live.get("hourly_radiation"):
             hourly_forecast = np.array(real_hourly)
     except Exception:
         pass
+
+# FIX: Daytime average only 6am-6pm, not 24h average with night 0s
 avg_power = hourly_forecast.mean()
+daytime_hours = hourly_forecast[6:19]
+avg_daytime = float(daytime_hours.mean()) if len(daytime_hours) > 0 else float(avg_power)
 
 pv_now = float(hourly_forecast[lagos_hour()]) if len(hourly_forecast) == 24 else float(pred_pv)
 if live is not None and live.get("radiation_live") is not None:
     live_rad = live["radiation_live"] or 0
     live_temp_for_pv = live.get("temp_live") or 25
     temp_factor_live = 1 - 0.004 * max(0, live_temp_for_pv - 25)
-    pv_from_live = (live_rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_live
+    # FIX: * SYSTEM_LOSS - this is the accurate live PV
+    pv_from_live = (live_rad / 1000.0) * panel_area * PANEL_EFF * temp_factor_live * SYSTEM_LOSS
     pv_now = round(max(0, pv_from_live), 2)
 
-st.subheader(f"📊 Live Forecast for Abuja - {lagos_now().strftime('%d %b %Y')}")
+# ==========================================================
+# DISPLAY 1: MAIN FORECAST FIRST - NASA + ML (THE PROJECT)
+# ==========================================================
+st.subheader(f"📊 Live Forecast for Abuja - {lagos_now().strftime('%d %b %Y')} | NASA + ML Model")
 col1, col2, col3, col4 = st.columns(4)
 last = df.iloc[-1]
 irradiance_today = last['irradiance (kW-hr/m^2/day)']
@@ -407,13 +348,13 @@ now_hour_forecast = lagos_hour()
 is_evening_forecast = now_hour_forecast >= 17 or now_hour_forecast < 6
 with col1:
     st.metric("☀️ Sunlight Today", f"{irradiance_today:.2f} kWh")
-    if is_evening_forecast:
+    if is_evening_forecast or is_sunset_soon:
         if irradiance_today >= 5.5:
-            st.caption("☀️ Today Was Sunny - Sun has set")
+            st.caption("☀️ Today Was Sunny - Sun is setting")
         elif irradiance_today >= 3.5:
-            st.caption("⛅ Today Was Fair - Sun has set")
+            st.caption("⛅ Today Was Fair - Sun is setting")
         else:
-            st.caption("🌧️ Today Was Cloudy - Sun has set")
+            st.caption("🌧️ Today Was Cloudy - Sun is setting")
     else:
         if irradiance_today >= 5.5:
             st.caption("☀️ Sunny Day - Plenty sun")
@@ -441,8 +382,8 @@ with col3:
         st.caption("🏜️ Dry Air")
 with col4:
     st.metric("⚡ PV Power Now", f"{pv_output:.2f} kW")
-    if is_evening_forecast:
-        st.caption("🌙 Sun has set - No power now")
+    if is_evening_forecast or is_sunset_soon:
+        st.caption("🌙 Sun is setting - Power dropping naturally")
     elif pv_output >= 2.5:
         st.caption("⭐ Excellence - Very well")
     elif pv_output >= 1.5:
@@ -451,8 +392,68 @@ with col4:
         st.caption("⚠️ Low - Not much")
     else:
         st.caption("🌑 No power - Night")
-st.caption(f"Model predicted irradiance: {pred_irradiance:.2f} kW-hr/m²/day | Your panel: {panel_area:.1f} m² at {panel_eff_pct:.1f}% → Predicted Power: {pred_pv:.2f} kW")
+st.caption(f"Model predicted irradiance: {pred_irradiance:.2f} kW-hr/m²/day | Your panel: {panel_area:.1f} m² at {panel_eff_pct:.1f}% → Predicted Power: {pred_pv:.2f} kW (includes 15% system loss)")
 
+# ==========================================================
+# DISPLAY 2: OPEN-METEO SECONDARY - COLLAPSED, SMALLER
+# ==========================================================
+if live is not None:
+    with st.expander("🌤️ Live Right Now in Abuja - Open-Meteo (Secondary Check - Click to open)", expanded=False):
+        st.caption("This is just a live sky check. Your main prediction above is from NASA + ML.")
+        c1, c2, c3, c4 = st.columns(4)
+        live_radiation = live['radiation_live'] if live['radiation_live'] is not None else 0
+        with c1:
+            st.metric("☀️ Live Radiation", f"{live_radiation:.0f} W/m²")
+            if is_evening or is_sunset_soon:
+                st.caption("🌙 Sun is setting - No more charging today")
+            elif live_radiation >= 600:
+                st.caption("🔥 Very Hot Sun - Charging very fast")
+            elif live_radiation >= 300:
+                st.caption("☀️ Hot Sun - Charging well")
+            elif live_radiation >= 100:
+                st.caption("🌤️ Small Sun - Charging slowly")
+            else:
+                st.caption("🌑 No Sun - Not charging")
+        live_temp = live['temp_live'] if live['temp_live'] is not None else 0
+        with c2:
+            st.metric("🌡️ Live Temp", f"{live_temp:.1f} °C")
+            if live_temp >= 35:
+                st.caption("🥵 Very Hot")
+            elif live_temp >= 28:
+                st.caption("☀️ Hot")
+            elif live_temp >= 22:
+                st.caption("😊 Fine / Cool")
+            else:
+                st.caption("❄️ Cold")
+        live_cloud = live['cloud_live'] if live['cloud_live'] is not None else 0
+        with c3:
+            st.metric("☁️ Cloud Cover", f"{live_cloud:.0f} %")
+            if is_evening or is_sunset_soon:
+                st.caption("🌙 Night time - Cloud does not matter now")
+            elif live_cloud <= 10:
+                st.caption("☀️ Clear Sky - No cloud")
+            elif live_cloud <= 50:
+                st.caption("⛅ Small Cloud")
+            else:
+                st.caption("☁️ Plenty Cloud - Sun is blocked")
+        live_wind = live['wind_live'] if live['wind_live'] is not None else 0
+        with c4:
+            st.metric("💨 Wind", f"{live_wind:.1f} km/h")
+            if live_wind >= 30:
+                st.caption("💨 Strong Wind")
+            elif live_wind >= 10:
+                st.caption("🍃 Small Wind")
+            else:
+                st.caption("😊 Calm - No wind")
+        if is_evening or is_sunset_soon:
+            st.info("🌙 Evening / Night time - Sun is setting / already down. No more charging today. Use your battery / grid for tonight. Tomorrow sun will come again.")
+        elif live['radiation_live'] is not None and live['radiation_live'] < 200 and pred_pv > 2.5:
+            st.warning("⚠️ Live sky is cloudy right now, but daily forecast is high. Expect lower power for the next 1-2 hours, then it should recover.")
+        st.caption(f"Live update: {live['time']} | Source: Open-Meteo (free, no key) | Location: Abuja 9.08, 7.49 | PV formula: (Radiation/1000) x Area x Efficiency x Temp Factor x 0.85 loss")
+else:
+    st.info("ℹ️ Live Open-Meteo data unavailable right now. Showing NASA forecast only. System still predicts from NASA + ML model (fallback).")
+
+# --- GRAPH 1 ---
 st.subheader("📈 24-Hour Solar Forecast - Abuja (From Open-Meteo Hourly)")
 fig, ax = plt.subplots(figsize=(12, 4))
 ax.plot(hours, hourly_forecast, marker='o', color='#FFA500', linewidth=2, label='Predicted PV Power (Open-Meteo)')
@@ -466,6 +467,7 @@ ax.grid(alpha=0.3)
 ax.legend()
 st.pyplot(fig)
 
+# --- GRAPH 2 ---
 st.subheader("📉 Last 30 Days Irradiance Trend - Abuja")
 fig2, ax2 = plt.subplots(figsize=(12, 3))
 ax2.plot(df['date'].tail(30), df['irradiance (kW-hr/m^2/day)'].tail(30), color='#1E90FF', marker='o')
@@ -475,6 +477,7 @@ ax2.grid(alpha=0.3)
 plt.xticks(rotation=45)
 st.pyplot(fig2)
 
+# --- TABLE ---
 st.subheader("📋 Hourly Breakdown")
 hourly_df = pd.DataFrame({
     'Hour': [f"{h}:00" for h in hours],
@@ -483,38 +486,40 @@ hourly_df = pd.DataFrame({
 })
 st.dataframe(hourly_df, use_container_width=True)
 
+# --- RECOMMENDATION - FIXED SUNSET ---
 st.subheader("💡 Recommendation")
-if is_evening_forecast:
-    st.info("🌙 It is evening now in Abuja. Today's sun is finished. Save your battery for tonight, use grid / generator if needed. Tomorrow's sun will charge again.")
+if is_evening_forecast or is_sunset_soon:
+    st.info("🌙 It is evening now in Abuja. Today's sun is finished / setting. This is NOT cloudy weather - it's just sunset. Save your battery for tonight, use grid / generator if needed. Tomorrow's sun will charge again.")
 elif user_type == "Grid Operator":
-    if avg_power > 1.4:
+    if avg_daytime > 1.4:
         st.success("✅ High solar in Abuja. You can reduce reliance on grid / diesel today.")
-    elif avg_power > 0.7:
+    elif avg_daytime > 0.7:
         st.warning("⚠️ Moderate solar in Abuja. Keep backup ready, use solar + grid mix.")
     else:
         st.error("🔴 Low solar in Abuja. Expect cloudy / rainy. Switch to grid / battery backup.")
 elif user_type == "Mini-Grid Operator":
-    if avg_power > 1.4:
+    if avg_daytime > 1.4:
         st.success("✅ High solar in Abuja. Charge batteries fully, you can serve more households today.")
-    elif avg_power > 0.7:
+    elif avg_daytime > 0.7:
         st.warning("⚠️ Moderate solar in Abuja. Manage load, prioritize essential loads in evening.")
     else:
         st.error("🔴 Low solar in Abuja. Conserve battery, use diesel backup if available.")
 else:
-    if avg_power > 1.4:
+    if avg_daytime > 1.4:
         st.success("✅ Great day in Abuja! Run washing machine, pump water, charge devices with solar.")
-    elif avg_power > 0.7:
+    elif avg_daytime > 0.7:
         st.warning("⚠️ Okay day in Abuja. Use solar in afternoon, save battery for night.")
     else:
         st.error("🔴 Cloudy day in Abuja. Don't rely on solar alone, keep PHCN / generator ready.")
 
+# --- BATTERY ADVICE ---
 st.subheader("🔋 Battery Advice - What To Do Now")
 now_hour = lagos_hour()
 remaining_energy = float(hourly_forecast[now_hour:].sum())
 battery_now_kwh = battery_size * (battery_now_pct / 100.0)
 battery_needed_kwh = battery_size - battery_now_kwh
 solar_after_load = max(0, remaining_energy - daily_load)
-if is_evening_forecast:
+if is_evening_forecast or is_sunset_soon:
     hours_to_full = 99
 else:
     hours_to_full = (battery_needed_kwh / max(0.1, pv_now)) if pv_now > 0 else 99
@@ -524,8 +529,8 @@ b1.caption(f"{battery_now_pct}% full")
 b2.metric("☀️ Solar Left", f"{remaining_energy:.1f} kWh")
 b2.caption("Total sun left today, before your load")
 b3.metric("⏱️ Time to Full", f"{hours_to_full:.1f} hrs" if hours_to_full < 20 else "Not today")
-if is_evening_forecast:
-    st.error(f"🔴 SAVE BATTERY FOR TONIGHT - Sun has set. No more charging today. You have {battery_now_kwh:.1f} kWh in battery. Use only lights / fan / phone. Use grid / generator if you must.")
+if is_evening_forecast or is_sunset_soon:
+    st.error(f"🔴 SAVE BATTERY FOR TONIGHT - Sun has set / setting. No more charging today. You have {battery_now_kwh:.1f} kWh in battery. Use only lights / fan / phone. Use grid / generator if you must.")
 elif pv_now > 2.0:
     st.success(f"✅ CHARGE NOW - Best window 11am to 3pm. You have ~{solar_after_load:.1f} kWh left after your load. Battery can be full in ~{hours_to_full:.1f} hrs. Run freezer / washing machine / pump now.")
 elif pv_now > 0.8:
@@ -537,6 +542,7 @@ if solar_after_load >= battery_needed_kwh:
 else:
     st.info(f"💡 Heads up: Today's remaining sun ({solar_after_load:.1f} kWh) is NOT enough to fill your battery ({battery_needed_kwh:.1f} kWh needed). Prioritize essentials.")
 
+# --- BATTERY HEALTH ---
 st.subheader("🩺 Battery Health - How Strong Is Your Battery?")
 health_loss = (battery_age_months * 0.25) + (battery_cycles * 0.02)
 health_pct = max(50.0, 100.0 - health_loss)
@@ -558,4 +564,4 @@ st.caption(f"Based on: {battery_age_months} months old, charging {charge_how_oft
 
 csv = hourly_df.to_csv(index=False)
 st.download_button("⬇️ Download Forecast for Abuja (CSV)", csv, "solar_forecast_abuja.csv", "text/csv")
-st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility")
+st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility | PV includes 15% system loss")
