@@ -261,7 +261,7 @@ if not get_forecast:
     st.markdown("### ☀️ What This System Does")
     st.markdown("""
     - Fetches **live weather** for Abuja from NASA POWER API
-    - Uses **Machine Learning** (Linear Regression vs XGBoost vs Random Forest) to predict solar irradiance
+    - Uses **Machine Learning** (Random Forest) to predict solar irradiance
     - Converts irradiance to **YOUR power** using YOUR panel area & efficiency
     - Shows **hourly forecast**, **30-day trend**, and **recommendation** for your user type
     - Random State = 42 fixed, so results are reproducible
@@ -559,4 +559,4 @@ st.caption(f"Based on: {battery_age_months} months old, charging {charge_how_oft
 
 csv = hourly_df.to_csv(index=False)
 st.download_button("⬇️ Download Forecast for Abuja (CSV)", csv, "solar_forecast_abuja.csv", "text/csv")
-st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Models: Linear Regression vs XGBoost vs Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility | PV includes 15% system loss | Status is % of your panel max")
+st.caption("Data: NASA POWER API (Live) + Open-Meteo Live Weather | Model: Random Forest | Location: Abuja, FCT (9.08, 7.49) | Seed: 42 for reproducibility | PV includes 15% system loss | Status is % of your panel max")
